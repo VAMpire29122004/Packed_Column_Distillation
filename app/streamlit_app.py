@@ -381,7 +381,10 @@ class Live:
     notices: tuple
 
 
-@st.cache_data(show_spinner=False)
+# cache_resource, not cache_data: cache_data pickles its result, and a dataclass defined in the script itself
+# (``Live``) cannot be pickled by newer Python / Streamlit versions ("not found as __main__.Live").  The result is
+# a frozen object that is only read, so sharing it is safe; ``key`` (the inputs fingerprint) is what is hashed.
+@st.cache_resource(show_spinner=False, max_entries=50)
 def compute_live(key: str, _inp: AppInputs) -> Live:
     """Everything that can be computed instantly for the current column."""
     inp = _inp
