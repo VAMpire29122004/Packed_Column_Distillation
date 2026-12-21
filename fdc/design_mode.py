@@ -33,6 +33,12 @@ How the design is solved
 The hydraulics are sized at the *upper* edge of the cut (hottest head, largest
 vapour volume), which is the most demanding point of that cut's collection.
 
+Vigreux column
+--------------
+A Vigreux column is fixed glassware, so ``rate_vigreux_column`` rates it instead of sizing it: stages
+needed against stages given, the reflux that would make up the gap, and the indented length that
+would close it.  The result is a ``DesignResult`` with ``column_type == "vigreux"``.
+
 Conventions
 -----------
 Diameters in mm, heights in m, pressures in mbar, temperatures in degC.  Cut limits
@@ -58,7 +64,7 @@ from dataclasses import dataclass
 from scipy.optimize import brentq
 
 from .batch_pot import BatchResult, BatchSpec, SimSettings, ThermalModel, simulate_batch
-from .hetp import HETPModel, HETPResult, hetp as hetp_model, packed_height_required
+from .hetp import HETPModel, HETPResult, hetp as hetp_model, packed_height_required, stages_available
 from .holdup import HoldupModel, internal_flows, liquid_holdup
 from .hydraulics import HydraulicsModel, column_hydraulics, flooding_vapour_rate
 from .packing import (H_BOTTOM_DEFAULT, H_TOP_DEFAULT, WALL_RATIO_MIN, ColumnGeometry, PackingSpec,
@@ -66,7 +72,9 @@ from .packing import (H_BOTTOM_DEFAULT, H_TOP_DEFAULT, WALL_RATIO_MIN, ColumnGeo
 from .properties.feed import FeedCharacterisation
 from .properties.fluids import Components, mixture_properties
 from .properties.vle import analyse_cut
-from .stages import R_FACTOR_DEFAULT, SeparationSpec, cut_stage_requirement
+from .stages import R_FACTOR_DEFAULT, SeparationSpec, cut_stage_requirement, required_reflux
+from .vigreux import (VigreuxHydraulicsModel, VigreuxSpec, vigreux_geometry, vigreux_hetp,
+                      vigreux_holdup, vigreux_hydraulics)
 
 # ASSUMPTION: common inner diameters of laboratory glass columns [mm].
 STANDARD_DIAMETERS_MM = (20.0, 25.0, 30.0, 40.0, 50.0, 60.0, 80.0, 100.0, 150.0)
@@ -137,6 +145,12 @@ class DesignResult:
     notes: tuple[str, ...]
     verification: BatchResult | None = None
     verification_error: str | None = None
+    # Vigreux rating only (None for a packed design): the glassware is fixed, so these say what it
+    # gives and what it would take to do better
+    N_available: float | None = None        # stages the indented zone provides, pot included
+    R_needed: float | None = None           # reflux ratio that makes the cut with those stages
+    H_required_m: float | None = None       # indented length for the needed stages at the design R
+    column_type: str = "packed"             # "packed" or "vigreux"
 
 
 # --------------------------------------------------------------------------
@@ -311,6 +325,118 @@ def design_column(
         notes=tuple(notes), verification=batch, verification_error=batch_err)
 
 
+def rate_vigreux_column(
+    feed: FeedCharacterisation,
+    p_top_mbar: float,
+    T_lo_c: float,
+    T_hi_c: float,
+    q_heater_w: float,
+    spec: VigreuxSpec = VigreuxSpec(),
+    m_feed_kg: float | None = None,
+    R: float | None = None,
+    sep: SeparationSpec = SeparationSpec(),
+    efficiency: float = 0.70,
+    hold_model: HoldupModel = HoldupModel(),
+    hyd_model: VigreuxHydraulicsModel = VigreuxHydraulicsModel(),
+    hetp_cfg: HETPModel = HETPModel(),
+    verify: bool = True,
+) -> DesignResult:
+    """Rate a Vigreux column for a target cut (design mode for fixed glassware).
+
+    A Vigreux column is bought, not sized: there is no diameter or height to
+    solve for.  So the question is turned round: how many stages does the cut
+    need, how many does this glassware give, and what would it take to close
+    the gap?  The answer comes back in a ``DesignResult`` (``D_mm`` is the bore,
+    ``H_pack_m`` the indented zone, ``limiting`` is "fixed glassware") with the
+    extra fields ``N_available``, ``R_needed`` and ``H_required_m`` filled in.
+
+    Parameters
+    ----------
+    feed                 : characterised feed.
+    p_top_mbar, q_heater_w : top pressure and heater power.
+    T_lo_c, T_hi_c       : cut limits, atmospheric-equivalent degC.
+    spec                 : the glassware (``vigreux.VigreuxSpec``).
+    m_feed_kg            : charge; needed only to verify by simulation.
+    R                    : reflux ratio; default 1.3 x the minimum, as in ``design_column``.
+    sep                  : cut-sharpness spec (key recovery, grey-zone width).
+    hold_model, hyd_model, hetp_cfg : calibration objects.
+    verify               : run ``simulate_batch`` on the column (needs ``m_feed_kg``).
+    """
+    comps = Components.from_feed(feed)
+    notes: list[str] = []
+
+    # ---- 1. stages the cut needs (same as the packed design) -------------------------
+    probe = cut_stage_requirement(feed, T_lo_c, T_hi_c, p_top_mbar, R=1.0e6, spec=sep)
+    if not probe.boundaries:
+        raise ValueError("This cut takes the whole feed: there is no separation to rate.")
+    R_min = probe.R_min
+    R_use = R_FACTOR_DEFAULT * R_min if R is None else R
+    if R_use <= R_min:
+        raise ValueError(f"R = {R_use:.2f} is at or below the minimum reflux ratio {R_min:.2f} "
+                         "for this cut and separation spec.")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        req = cut_stage_requirement(feed, T_lo_c, T_hi_c, p_top_mbar, R_use, sep)
+    gov = max(req.boundaries, key=lambda b: b.N_total)
+
+    # ---- 2. the glassware at the upper edge of the cut (hottest head, most vapour) ----
+    geom = vigreux_geometry(spec)
+    cut = analyse_cut(feed, T_lo_c, T_hi_c, p_top_mbar, gap_c=sep.gap_c)
+    _, x_cut = feed.cut_composition(T_lo_c, T_hi_c)
+    fluid = mixture_properties(comps, x_cut, cut.T_hi_c, p_top_mbar)
+    flows = internal_flows(q_heater_w, fluid.latent_kj_kg, R_use, efficiency)
+    h_res = vigreux_hetp(geom, fluid, flows, gov.alpha, hetp_cfg)
+    hold = vigreux_holdup(geom, fluid, flows, hold_model)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        hyd = vigreux_hydraulics(geom, fluid, flows, hold_model, hyd_model)
+
+    # ---- 3. what it gives against what is needed ----------------------------------------
+    N_avail = stages_available(geom.H_pack_m, h_res.hetp_m)
+    R_needed = max(required_reflux(N_avail, b.N_min, b.R_min) for b in req.boundaries)
+    H_req = packed_height_required(req.N_total, h_res.hetp_m)            # indented length for N_total at R_use
+
+    if N_avail < req.N_total:
+        fix = (f"R of at least {R_needed:.2f} would be needed with this column (a longer run)"
+               if math.isfinite(R_needed) else "this column cannot make the cut at any reflux ratio")
+        notes.append(f"Short of stages: the indented zone gives {N_avail:.1f} (HETP {h_res.hetp_m * 1000:.0f} mm) "
+                     f"against {req.N_total:.1f} needed at R = {R_use:.2f}; {fix}. About {H_req:.2f} m of indented "
+                     f"length ({H_req / geom.H_pack_m:.1f} columns of this size in series, or a packed column) "
+                     f"would meet it at R = {R_use:.2f}.")
+    else:
+        notes.append(f"The indented zone gives {N_avail:.1f} stages, enough for the {req.N_total:.1f} needed.")
+    if fluid.T_c < 15.0:
+        notes.append("The head is colder than typical condenser coolant at this pressure: light ends will "
+                     "not condense. Check the forerun with the batch simulation.")
+    if hyd.percent_flood > 85.0:
+        notes.append(f"Running at {hyd.percent_flood:.0f} % of flooding: lower the heater power.")
+
+    # ---- 4. verification by simulation ----------------------------------------------------
+    batch, batch_err = None, None
+    if verify and m_feed_kg is not None:
+        edges = (T_lo_c, T_hi_c) if T_lo_c > feed.curve.ibp_c + 1e-9 else (T_hi_c,)
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                batch = simulate_batch(
+                    feed, geom,
+                    BatchSpec(m_feed_kg=m_feed_kg, p_top_mbar=p_top_mbar, R=R_use, q_heater_w=q_heater_w,
+                              cut_edges_c=edges, efficiency=efficiency),
+                    hetp_m=h_res.hetp_m, hold_model=hold_model, hyd_model=hyd_model)
+        except ValueError as exc:
+            batch_err = str(exc)
+
+    D_mm = geom.D_m * 1000.0
+    return DesignResult(
+        p_top_mbar=p_top_mbar, T_lo_c=T_lo_c, T_hi_c=T_hi_c, q_heater_w=q_heater_w,
+        D_mm=D_mm, D_solved_mm=D_mm, limiting="fixed glassware", H_pack_m=geom.H_pack_m, H_col_m=geom.H_col_m,
+        N_total=req.N_total, N_packing=req.N_packing, R=R_use, R_min=R_min, alpha=gov.alpha,
+        hetp_m=h_res.hetp_m, percent_flood=hyd.percent_flood, F_factor=hyd.F_factor, dp_mbar=hyd.dp_total_mbar,
+        p_pot_mbar=hyd.p_pot_mbar, holdup_kg=hold.mass_kg, m_pack_kg=0.0, wall_ratio=geom.wall_ratio,
+        geom=geom, hetp_detail=h_res, notes=tuple(notes), verification=batch, verification_error=batch_err,
+        N_available=N_avail, R_needed=R_needed, H_required_m=H_req, column_type="vigreux")
+
+
 def compare_packings(sizes_mm, kind: str = "glass_beads", **kwargs) -> list:
     """Design the column for several packing sizes.
 
@@ -370,3 +496,11 @@ if __name__ == "__main__":
             print(f"  {p:10.0f} {r.D_mm:5.0f} {r.H_pack_m:8.2f} {r.N_total:7.1f} {r.dp_mbar:8.2f}")
         except ValueError as exc:
             print(f"  {p:10.0f}  --  {str(exc)[:60]}")
+
+    print("\nVigreux column (29 cm, 8 rings of 3), same cut, pressure and heater:")
+    v = rate_vigreux_column(feed, 100.0, 150.0, 250.0, 100.0, m_feed_kg=1.0)
+    print(f"  needs {v.N_total:.1f} stages at R = {v.R:.2f}; the indented zone gives {v.N_available:.1f} (HETP {v.hetp_m * 1000:.0f} mm)")
+    print(f"  reflux needed with it {v.R_needed:.2f}; indented length for the cut {v.H_required_m:.2f} m; "
+          f"{v.percent_flood:.0f} % of flooding, dP {v.dp_mbar:.4f} mbar, hold-up {v.holdup_kg * 1000:.1f} g")
+    for n in v.notes:
+        print("  note:", n)
