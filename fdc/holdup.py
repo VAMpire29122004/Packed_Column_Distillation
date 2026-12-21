@@ -198,7 +198,15 @@ def liquid_holdup(
             (liquid density, viscosity and surface tension are used).
     flows : ``internal_flows(...)`` result (reflux sets the liquid load).
     model : calibration parameters.
+
+    A Vigreux geometry (``geom.kind == "vigreux"``) is handed to ``vigreux.py``,
+    which has its own film and pool model.  The import is local because
+    ``vigreux`` itself imports this module.
     """
+    if geom.kind == "vigreux":
+        from .vigreux import vigreux_holdup
+        return vigreux_holdup(geom, fluid, flows, model)
+
     Q_L = flows.m_reflux / fluid.rho_L                      # liquid volumetric flow [m3/s]
     u_L = Q_L / geom.area_m2                                # superficial velocity [m/s]
 

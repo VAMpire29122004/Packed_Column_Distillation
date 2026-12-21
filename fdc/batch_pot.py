@@ -74,8 +74,8 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from .holdup import HoldupModel, InternalFlows, internal_flows, liquid_holdup
-from .hydraulics import HydraulicsModel, irrigated_pressure_gradient
+from .holdup import HoldupModel, internal_flows, liquid_holdup
+from .hydraulics import HydraulicsModel, state_at_vapour_rate
 from .hetp import HETPModel, hetp as hetp_model, stages_available
 from .packing import ColumnGeometry
 from .properties.feed import FeedCharacterisation, KELVIN_OFFSET
@@ -454,12 +454,8 @@ def simulate_batch(
             fl_head = mixture_properties(comps, x_d, T_head_c, p_top, y_vap=x_d)
             m_v = V_mol * fl_head.mw_vapour / 1000.0
             fr = spec.R / (spec.R + 1.0)
-            flows = InternalFlows(m_v, m_v * fr, m_v * (1.0 - fr))
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore")
-                hold = liquid_holdup(geom, fl_head, flows, hold_model)
-            dpdz = irrigated_pressure_gradient(hold.h_total, geom, fl_head,
-                                               m_v / (fl_head.rho_V * geom.area_m2), hyd_model)
+            # one entry point for packed beds and the Vigreux column (None gradient = flooded)
+            _, _, dpdz = state_at_vapour_rate(m_v, fr, geom, fl_head, hold_model, hyd_model)
             if dpdz is None:
                 stop = "flooded"
                 break

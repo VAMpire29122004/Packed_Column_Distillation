@@ -34,8 +34,8 @@ import warnings
 import numpy as np
 from matplotlib.figure import Figure
 
-from fdc.holdup import internal_flows, liquid_holdup
-from fdc.hydraulics import flooding_vapour_rate, irrigated_pressure_gradient
+from fdc.holdup import internal_flows
+from fdc.hydraulics import flooding_vapour_rate, state_at_vapour_rate
 from fdc.properties.vle import boiling_point_at_pressure
 from fdc.stages import SeparationSpec, cut_stage_requirement, stages_at_reflux
 
@@ -244,10 +244,8 @@ def hydraulics_vs_power_plot(geom, fluid, R: float, efficiency: float = 0.70, q_
     dp = np.full(n_points, np.nan)
     for i, q in enumerate(powers):
         flows = internal_flows(float(q), fluid.latent_kj_kg, R, efficiency)
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            h0 = liquid_holdup(geom, fluid, flows, hold_model).h_total
-        g = irrigated_pressure_gradient(h0, geom, fluid, flows.m_vapour / (fluid.rho_V * geom.area_m2), hyd_model)
+        # same entry point for packed beds and the Vigreux column (None = flooded)
+        _, _, g = state_at_vapour_rate(flows.m_vapour, phi, geom, fluid, hold_model, hyd_model)
         if g is not None:
             dp[i] = g * geom.H_pack_m * 0.01                                          # Pa -> mbar
     pct = 100.0 * powers / q_flood

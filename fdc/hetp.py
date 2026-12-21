@@ -221,7 +221,14 @@ def hetp(
     alpha : relative volatility of the key pair (for example
             ``stages.BoundaryStages.alpha`` of the governing boundary).
     model : calibration parameters.
+
+    A Vigreux geometry is handed to ``vigreux.py`` (empirical HETP: Onda's
+    film theory does not apply to an empty indented tube).
     """
+    if geom.kind == "vigreux":
+        from .vigreux import vigreux_hetp           # local import: vigreux imports this module
+        return vigreux_hetp(geom, fluid, flows, alpha, model)
+
     if alpha <= 1.0:
         raise ValueError("Relative volatility must exceed 1.")
     if flows.m_vapour <= 0.0:

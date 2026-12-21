@@ -152,10 +152,30 @@ def irrigated_pressure_gradient(h0: float, geom: ColumnGeometry, fluid: FluidPro
 # Flooding search
 # --------------------------------------------------------------------------
 
-def _state_at_vapour_rate(m_V: float, reflux_fraction: float, geom: ColumnGeometry,
-                          fluid: FluidProps, hold_model: HoldupModel, model: HydraulicsModel):
-    """Hold-up and irrigated gradient when the vapour flow is ``m_V`` [kg/s]
-    and the reflux fraction L/V is held constant."""
+def _vigreux_model(model):
+    """Hydraulics constants for a Vigreux column.
+
+    The packed-bed ``HydraulicsModel`` (Ergun constants, loading coefficient)
+    means nothing for an empty indented tube, so unless the caller passed a
+    ``vigreux.VigreuxHydraulicsModel`` the Vigreux defaults are used.
+    """
+    from .vigreux import VigreuxHydraulicsModel     # local import: vigreux imports this module
+    return model if isinstance(model, VigreuxHydraulicsModel) else VigreuxHydraulicsModel()
+
+
+def state_at_vapour_rate(m_V: float, reflux_fraction: float, geom: ColumnGeometry,
+                         fluid: FluidProps, hold_model: HoldupModel, model: HydraulicsModel):
+    """Hold-up, superficial velocity and pressure gradient [Pa/m] when the vapour
+    flow is ``m_V`` [kg/s] and the reflux fraction L/V is held constant.
+
+    The gradient is ``None`` if the column is flooded.  Works for packed beds
+    and, through ``vigreux.py``, for a Vigreux column; the batch simulation and
+    the plots call this one entry point.
+    """
+    if geom.kind == "vigreux":
+        from .vigreux import vigreux_state_at_vapour_rate
+        return vigreux_state_at_vapour_rate(m_V, reflux_fraction, geom, fluid, hold_model,
+                                            _vigreux_model(model))
     flows = InternalFlows(m_V, m_V * reflux_fraction, m_V * (1.0 - reflux_fraction))
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")               # hold-up's own flooding warning
@@ -164,13 +184,21 @@ def _state_at_vapour_rate(m_V: float, reflux_fraction: float, geom: ColumnGeomet
     return hold, u_V, irrigated_pressure_gradient(hold.h_total, geom, fluid, u_V, model)
 
 
+_state_at_vapour_rate = state_at_vapour_rate        # old private name, kept for existing callers
+
+
 def flooding_vapour_rate(reflux_fraction: float, geom: ColumnGeometry, fluid: FluidProps,
                          hold_model: HoldupModel = HoldupModel(),
                          model: HydraulicsModel = HydraulicsModel()) -> float:
     """Vapour flow [kg/s] at which the bed floods, at constant L/V.
 
-    Brackets the flooding point by doubling, then bisects.
+    Brackets the flooding point by doubling, then bisects.  A Vigreux column
+    has a closed-form answer (``vigreux.vigreux_flooding_vapour_rate``).
     """
+    if geom.kind == "vigreux":
+        from .vigreux import vigreux_flooding_vapour_rate
+        return vigreux_flooding_vapour_rate(reflux_fraction, geom, fluid, _vigreux_model(model))
+
     def flooded(m_V):
         return _state_at_vapour_rate(m_V, reflux_fraction, geom, fluid, hold_model, model)[2] is None
 
@@ -227,7 +255,13 @@ def column_hydraulics(
                  conditions (needs rho_V, mu_V, rho_L, mu_L, sigma).
     flows      : ``holdup.internal_flows(...)`` (sets V and the L/V split).
     hold_model, model : calibration parameters for hold-up and pressure drop.
+
+    A Vigreux geometry returns the same ``HydraulicsResult`` from ``vigreux.py``.
     """
+    if geom.kind == "vigreux":
+        from .vigreux import vigreux_hydraulics
+        return vigreux_hydraulics(geom, fluid, flows, hold_model, _vigreux_model(model))
+
     if flows.m_vapour <= 0.0:
         raise ValueError("No vapour flow: heater power must be positive.")
     phi = flows.m_reflux / flows.m_vapour                 # reflux fraction L/V
