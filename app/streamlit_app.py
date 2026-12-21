@@ -16,6 +16,8 @@ Layout
 * Design  : solve diameter and packed height for the target cut, compare packing
             sizes and pressures, and apply a design to the inputs.
 * Plots   : feed curve, vacuum boiling points, stages vs reflux, hydraulics.
+* Literature: the sidebar can load a published experiment (Zeb et al. 2025); the Rating
+            tab then replays it cut by cut and compares the result with the paper.
 * Run log : record each run (inputs, outputs and optional bench measurements) to
             a local buffer and, through a service-account "bot", to a Google Sheet.
 
@@ -33,7 +35,7 @@ import re
 import sys
 import uuid
 import warnings
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))     # repo root: `fdc` and `app` import
@@ -46,11 +48,12 @@ from app import plots
 from app.run_log import GSheetLogger, MemoryLog, RunLogError, build_record
 from app.schematic import (SchematicState, geometry_fields, render_schematic, state_from_batch,
                            state_from_design)
-from fdc.batch_pot import BatchSpec, ThermalModel, simulate_batch
+from fdc.batch_pot import BatchSpec, SimSettings, ThermalModel, simulate_batch
 from fdc.design_mode import DesignTargets, compare_packings, design_column, rate_vigreux_column
 from fdc.hetp import HETPModel, hetp as hetp_model, packed_height_required, stages_available
 from fdc.holdup import HoldupModel, internal_flows, liquid_holdup
 from fdc.hydraulics import HydraulicsModel, column_hydraulics
+from fdc.literature import CASES, simulate_case
 from fdc.packing import PackingSpec, column_geometry
 from fdc.properties.feed import DEFAULT_WPPO_TBP, TBPCurve, characterise_feed
 from fdc.properties.fluids import Components, mixture_properties
@@ -140,6 +143,10 @@ class AppInputs:
     vig_width_mm: float = 8.0
     vig_flood_c: float = KUTATELADZE_C
     vig_k_ring: float = 1.0
+    # measured values that replace the model's (None = use the model)
+    hetp_override_mm: float | None = None
+    holdup_override_pct: float | None = None        # % of the charge
+    skip_hydraulics: bool = False                   # bed the model cannot describe: no pressure drop or flooding
 
 
 def fingerprint(inp: AppInputs) -> str:
@@ -156,11 +163,39 @@ def apply_design_to_inputs() -> None:
     st.session_state["H_pack_m"] = float(round(max(d.H_pack_m, 0.05), 2))
 
 
+def load_literature_case() -> None:
+    """Callback: fill the inputs with a published experiment (runs before the widgets are drawn).
+
+    The paper's column is a structured packing the engine does not model, so it enters as a stand-in
+    glass-bead bed of the right size with the *measured* HETP and hold-up switched on.
+    """
+    ss = st.session_state
+    case = CASES[ss["lit_pick"]]
+    rec = case.cuts[case.focus]                         # the cut the paper is about
+    ss["tbp_loaded"] = pd.DataFrame(case.tbp, columns=list(TBP_DEFAULT.columns))
+    ss["tbp_version"] = ss.get("tbp_version", 0) + 1    # a new editor key makes the table editor show the new data
+    ss.update(
+        m_feed_kg=round(case.charge_kg, 3), use_sg=True, sg_feed=case.sg_feed, n_pseudo=30,
+        T_lo=float(rec.T_lo_c), T_hi=float(rec.T_hi_c), p_top=min(rec.p_mbar, 1013.25), R_auto=False,
+        R_manual=float(rec.R), q_heater=rec.heat_fraction * case.heater_max_w,
+        T_cond=min(max(rec.T_condenser_c, -20.0), 60.0),
+        column_type="packed", kind="glass_beads", D_mm=case.D_mm, H_pack_m=case.H_pack_m,
+        use_hetp_override=True, hetp_override_mm=round(case.hetp_m * 1000.0, 1),
+        use_holdup_override=True, holdup_override_pct=case.holdup_pct, skip_hydraulics=True,
+        lit_case=case.key)
+    ss.pop("lit_result", None)                          # an old comparison belongs to the old inputs
+
+
 def read_sidebar() -> AppInputs:
     st.session_state.setdefault("D_mm", 50.0)          # set here, not as widget defaults, because the
     st.session_state.setdefault("H_pack_m", 0.60)      # design can overwrite them through a callback
     with st.sidebar:
         st.header("Inputs")
+        with st.expander("Literature case"):
+            st.selectbox("Published experiment", list(CASES), format_func=lambda k: CASES[k].title, key="lit_pick")
+            st.button("Load into the inputs", on_click=load_literature_case, key="btn_lit_load")
+            st.caption("Fills the feed, cut, operating point and column with the paper's values. Its Montz-Pak packing is "
+                       "not modelled: it enters as the measured HETP and hold-up. Then compare in the Rating tab.")
         with st.expander("Feed (WPPO)", expanded=True):
             m_feed = st.number_input("Charge to the pot (kg)", 0.05, 50.0, 1.0, 0.05, key="m_feed_kg")
             use_sg = st.checkbox("I have a measured density", value=True, key="use_sg")
@@ -168,7 +203,8 @@ def read_sidebar() -> AppInputs:
                                  disabled=not use_sg, format="%.3f")
             n_pseudo = st.slider("Pseudo-components", 20, 40, 30, key="n_pseudo")
             st.caption("Boiling-point curve (replace the placeholder with your SimDis/TBP data):")
-            tbp_df = st.data_editor(TBP_DEFAULT, num_rows="dynamic", hide_index=True, key="tbp_editor")
+            tbp_df = st.data_editor(st.session_state.get("tbp_loaded", TBP_DEFAULT), num_rows="dynamic", hide_index=True,
+                                    key=f"tbp_editor_{st.session_state.get('tbp_version', 0)}")
         with st.expander("Cut and separation", expanded=True):
             lo = st.number_input("Cut lower limit (\u00b0C, atmospheric-equivalent)", 0.0, 800.0, 150.0, 5.0, key="T_lo")
             hi = st.number_input("Cut upper limit (\u00b0C, atmospheric-equivalent)", 0.0, 800.0, 250.0, 5.0, key="T_hi")
@@ -233,6 +269,18 @@ def read_sidebar() -> AppInputs:
                                         disabled=not vig)
             ea = st.number_input("Thermal degradation Ea (kJ/mol)", 50.0, 400.0, 200.0, 10.0, key="Ea")
             t_lim = st.number_input("Pot temperature limit (\u00b0C)", 100.0, 450.0, 300.0, 10.0, key="T_limit")
+            use_het = st.checkbox("Use a measured HETP", value=False, key="use_hetp_override",
+                                  help="Replaces the model HETP, e.g. with a value from a calibration distillation.")
+            het_mm = st.number_input("Measured HETP (mm)", 10.0, 1000.0, 150.0, 5.0, key="hetp_override_mm",
+                                     disabled=not use_het)
+            use_hold = st.checkbox("Use a measured hold-up", value=False, key="use_holdup_override",
+                                   help="Replaces the hold-up correlation, in the live numbers and in the batch simulation.")
+            hold_pct = st.number_input("Hold-up (% of the charge)", 0.5, 40.0, 6.0, 0.5, key="holdup_override_pct",
+                                       disabled=not use_hold)
+            skip_hyd = st.checkbox("Ignore the bed hydraulics", value=False, key="skip_hydraulics",
+                                   help="For a bed the model does not describe (e.g. structured packing): the batch "
+                                        "simulation runs without pressure-drop feedback and cannot flood, and the flooding "
+                                        "verdict is hidden. Pressure drop and % flooding are then not meaningful.")
 
     # validate the boiling-point table before anything uses it
     d = tbp_df.dropna()
@@ -254,7 +302,9 @@ def read_sidebar() -> AppInputs:
         column_type=column_type, vig_H_total_m=vh_total / 100.0, vig_H_eff_m=vh_eff / 100.0,
         vig_H_below_m=vh_below / 100.0, vig_circ_mm=v_circ, vig_wall_mm=v_wall, vig_n_rings=int(v_rings),
         vig_per_ring=int(v_per), vig_pitch_m=v_pitch / 100.0, vig_depth_mm=v_depth, vig_width_mm=v_width,
-        vig_flood_c=vig_flood, vig_k_ring=vig_kring)
+        vig_flood_c=vig_flood, vig_k_ring=vig_kring,
+        hetp_override_mm=het_mm if use_het else None, holdup_override_pct=hold_pct if use_hold else None,
+        skip_hydraulics=skip_hyd)
     if vig:                                          # report bad glassware here, not deep in a calculation
         try:
             vigreux_geometry(vigreux_spec(inp))
@@ -356,12 +406,16 @@ def compute_live(key: str, _inp: AppInputs) -> Live:
     geom, m2 = run_captured(build_geometry, inp)
     notices += m2
     het, m3 = run_captured(hetp_model, geom, fluid, flows, gov.alpha, het_m)
+    if inp.hetp_override_mm is not None:                  # measured HETP replaces the model value
+        het = replace(het, hetp_m=inp.hetp_override_mm / 1000.0)
     notices += m3
     N_avail = stages_available(geom.H_pack_m, het.hetp_m)
     R_needed = max(required_reflux(N_avail, b.N_min, b.R_min) for b in req.boundaries)
     hyd, m4 = run_captured(column_hydraulics, geom, fluid, flows, hold_m, hyd_m)
     notices += m4
     hold = liquid_holdup(geom, fluid, flows, hold_m)
+    if inp.holdup_override_pct is not None:               # measured hold-up replaces the correlation
+        hold = replace(hold, mass_kg=inp.holdup_override_pct / 100.0 * inp.m_feed_kg)
     return Live(feed=feed, cut=cut, req=req, R_use=R_use, R_min=probe.R_min, gov=gov, fluid=fluid, flows=flows,
                 geom=geom, hetp=het, N_avail=N_avail, R_needed=R_needed,
                 H_required=packed_height_required(req.N_total, het.hetp_m) if math.isfinite(req.N_total) else math.inf,
@@ -507,7 +561,7 @@ def live_state(inp: AppInputs, live: Live) -> SchematicState:
         (f"{inp.T_lo_c:.0f}\u2013{inp.T_hi_c:.0f} \u00b0C",)
     return SchematicState(
         **geometry_fields(live.geom), R=live.R_use, q_heater_w=inp.q_heater_w, p_top_mbar=inp.p_top_mbar,
-        percent_flood=live.hyd.percent_flood, flooded=live.hyd.flooded, saturation=live.hold.saturation,
+        percent_flood=live.hyd.percent_flood, flooded=live.hyd.flooded and not inp.skip_hydraulics, saturation=live.hold.saturation,
         cut_labels=labels, cut_masses_g=tuple(0.0 for _ in labels))
 
 
@@ -516,6 +570,11 @@ def live_state(inp: AppInputs, live: Live) -> SchematicState:
 # --------------------------------------------------------------------------
 
 def tab_overview(inp: AppInputs, live: Live) -> None:
+    if st.session_state.get("lit_case"):
+        case = CASES[st.session_state["lit_case"]]
+        st.info(f"Literature case loaded: {case.title}. {case.packing}. The pressure drop and % flooding below are for a "
+                "stand-in glass-bead bed and mean nothing for this packing (the paper measured 2 mbar and 6 % hold-up). "
+                "Use the Rating tab to compare with the paper.")
     c = st.columns(4)
     c[0].metric("Head window to collect", f"{live.cut.T_lo_c:.0f}\u2013{live.cut.T_hi_c:.0f} \u00b0C")
     c[1].metric("Cut available", f"{live.avail_g:.0f} g", f"{100 * live.avail_g / (inp.m_feed_kg * 1000):.0f} % of feed", delta_color="off")
@@ -529,7 +588,7 @@ def tab_overview(inp: AppInputs, live: Live) -> None:
     c[3].metric("Liquid held on packing", f"{live.hold.mass_kg * 1000:.0f} g", f"{live.hold.saturation:.0%} of voids", delta_color="off")
 
     what = "of indented length" if live.geom.kind == "vigreux" else "of packing"
-    if live.hyd.flooded:
+    if live.hyd.flooded and not inp.skip_hydraulics:
         st.error("The column floods at this heater power: lower the power, use larger packing or a wider column.")
     elif live.N_avail >= live.req.N_total:
         st.success(f"This column provides enough stages at R = {live.R_use:.2f}.")
@@ -556,7 +615,59 @@ def tab_overview(inp: AppInputs, live: Live) -> None:
     show_schematic(live_state(inp, live))
 
 
+# Error measures of the paper's own Aspen Plus model (ASTM D2887 curve, Peng-Robinson), paper Table 4:
+# (mean relative error, Theil inequality coefficient) of the cut yields.  Acceptance in the paper: TIC < 0.3.
+PAPER_ASPEN_YIELD = {"zeb2025_hdpe": (0.08, 0.05), "zeb2025_pp": (0.18, 0.06)}
+
+
+def literature_panel(inp: AppInputs, live: Live, fp: str) -> None:
+    """Replay the loaded published experiment cut by cut and compare it with the paper's measurements."""
+    case = CASES[st.session_state["lit_case"]]
+    st.subheader("Compare with the paper")
+    st.caption(f"{case.reference}. {case.note} Pressure, reflux, power and condenser temperature of every cut are the "
+               "paper's; the feed, HETP, hold-up, heater efficiency and pot limit come from the sidebar.")
+    if st.button("Run the paper's procedure", key="btn_lit_run"):
+        hold_pct = inp.holdup_override_pct if inp.holdup_override_pct is not None else case.holdup_pct
+        thermal = ThermalModel(Ea_kj_mol=inp.Ea_kj_mol, T_limit_c=inp.T_limit_c)
+        try:
+            with st.spinner("Replaying the experiment cut by cut..."):
+                out, _ = run_captured(simulate_case, case, live.feed, live.geom, live.hetp.hetp_m,
+                                      efficiency=inp.efficiency, holdup_kg=hold_pct / 100.0 * case.charge_kg,
+                                      thermal=thermal)
+        except ValueError as exc:
+            st.error(str(exc))
+        else:
+            st.session_state["lit_result"] = dict(out=out, fp=fp, key=case.key)
+
+    res = st.session_state.get("lit_result")
+    if not res or res["key"] != case.key:
+        return
+    if res["fp"] != fp:
+        st.warning("The inputs have changed since this comparison: press **Run the paper's procedure** to update it.")
+    out = res["out"]
+    ref = PAPER_ASPEN_YIELD.get(case.key)
+    c = st.columns(4)
+    c[0].metric("Yield error (MRE)", f"{out.mre_yield:.0%}", f"TIC {out.tic_yield:.3f}", delta_color="off")
+    c[1].metric("Purity error (MRE)", f"{out.mre_purity:.0%}", f"TIC {out.tic_purity:.3f}", delta_color="off")
+    c[2].metric("Stages", fnum(out.N_total), f"HETP {out.hetp_m * 1000:.0f} mm", delta_color="off")
+    c[3].metric("Hold-up", f"{out.holdup_kg * 1000:.0f} g")
+    df = pd.DataFrame([{
+        "Cut": r.label, "Window": r.window, "P (mbar)": r.p_mbar,
+        "Yield, model (%)": round(r.yield_sim, 1), "Yield, paper (%)": round(r.yield_exp, 1),
+        "\u00b1 sd": r.yield_sd, "Difference": round(r.yield_sim - r.yield_exp, 1),
+        "Purity, model (%)": None if r.purity_sim is None else round(r.purity_sim, 1),
+        "Purity, paper (%)": r.purity_exp, "Run ended": r.stop_reason} for r in out.rows])
+    st.dataframe(df, hide_index=True)
+    st.bar_chart(df.set_index("Cut")[["Yield, model (%)", "Yield, paper (%)"]])
+    if ref:
+        st.caption(f"For reference, the paper's own Aspen Plus model reached MRE {ref[0]:.0%} and TIC {ref[1]:.2f} on these "
+                   "yields (they accept TIC below 0.3). Purity here is the mass % of a cut inside its own boiling window.")
+
+
 def tab_rating(inp: AppInputs, live: Live, fp: str) -> None:
+    if st.session_state.get("lit_case"):
+        literature_panel(inp, live, fp)
+        st.divider()
     st.write("Simulate the whole batch with the column as set in the sidebar.")
     if st.button("Simulate batch", type="primary", key="btn_sim"):
         edges = (inp.T_lo_c, inp.T_hi_c) if inp.T_lo_c > live.feed.curve.ibp_c + 1e-9 else (inp.T_hi_c,)
@@ -567,7 +678,10 @@ def tab_rating(inp: AppInputs, live: Live, fp: str) -> None:
         try:
             with st.spinner("Simulating..."):
                 res, msgs = run_captured(simulate_batch, live.feed, live.geom, spec, hetp_m=live.hetp.hetp_m,
-                                         thermal=thermal, hold_model=hold_m, hyd_model=hyd_m)
+                                         thermal=thermal, hold_model=hold_m, hyd_model=hyd_m,
+                                         holdup_kg_fixed=None if inp.holdup_override_pct is None
+                                         else inp.holdup_override_pct / 100.0 * inp.m_feed_kg,
+                                         settings=SimSettings(include_pressure_drop=not inp.skip_hydraulics))
         except ValueError as exc:
             st.error(str(exc))
             return
