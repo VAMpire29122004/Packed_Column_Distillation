@@ -10,7 +10,8 @@ What is scaled from the inputs
 ------------------------------
 * column height and packed-bed height (one common scale, so a taller bed looks
   taller), column diameter, bead size relative to the diameter (or a wool
-  texture for steel wool);
+  texture for steel wool); for a Vigreux column the indented zone, with its
+  rings of dents at the real pitch, and the longer plain tube below it;
 * liquid level in the pot, hold-up shading on the bed (from the liquid
   saturation of the voids), number and fill of the cut receivers;
 * live readouts on the instruments (TT-101 pot, TT-102 head, PT-101 top and
@@ -50,8 +51,12 @@ class SchematicState:
     D_mm: float = 50.0
     H_pack_m: float = 0.60
     H_col_m: float = 0.75
-    packing_kind: str = "glass_beads"      # or "steel_wool"
-    packing_size_mm: float = 5.0           # bead or wire diameter
+    packing_kind: str = "glass_beads"      # "glass_beads", "steel_wool" or "vigreux"
+    packing_size_mm: float = 5.0           # bead or wire diameter (Vigreux: dent depth)
+    H_below_m: float | None = None         # plain tube below the bed; None = one third of the unpacked height
+    n_rings: int = 8                       # Vigreux only: rings of indentations
+    ring_pitch_m: float = 0.025            # Vigreux only: spacing between rings
+    indent_depth_mm: float = 10.0          # Vigreux only: how far the dents reach into the bore
     # operating labels
     R: float | None = 5.0
     q_heater_w: float | None = 100.0
@@ -168,7 +173,9 @@ def render_schematic(s: SchematicState) -> str:
     y_col_bot = y_col_top + Hc
     Hp = s.H_pack_m * scale
     extra = Hc - Hp
-    y_bed_bot = y_col_bot - extra / 3.0
+    # plain tube below the bed: as given (the Vigreux has 7.5 cm below, 3 cm above), else a third of the spare height
+    below_px = extra / 3.0 if s.H_below_m is None else min(extra, s.H_below_m * scale)
+    y_bed_bot = y_col_bot - below_px
     y_bed_top = y_bed_bot - Hp
     cy = y_col_bot + 12 + 100                             # flask centre
     H_canvas = max(710.0, cy + 215.0)
@@ -176,12 +183,13 @@ def render_schematic(s: SchematicState) -> str:
     hw = max(88.0, Wc + 36.0)
     hx0, hx1 = Xc - hw / 2, Xc + hw / 2
     wool = s.packing_kind == "steel_wool"
+    vig = s.packing_kind == "vigreux"
 
     o = [f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1100 {H_canvas:.0f}" width="100%" role="img" '
          f'aria-label="Packed column schematic">',
          _defs(bead_px, wool),
          f'<rect x="1" y="1" width="1098" height="{H_canvas - 2:.0f}" rx="10" fill="#ffffff" stroke="#d0d0d0"/>',
-         _t(20, 28, "Packed-column batch fractionation of WPPO", 17, C_TEXT, weight="bold")]
+         _t(20, 28, ("Vigreux-column" if vig else "Packed-column") + " batch fractionation of WPPO", 17, C_TEXT, weight="bold")]
 
     # ---- heating mantle and flask ---------------------------------------------------
     o.append(f'<path d="M135,{cy + 160:.1f} Q135,{cy + 80:.1f} 260,{cy + 80:.1f} Q385,{cy + 80:.1f} 385,{cy + 160:.1f} '
@@ -221,29 +229,49 @@ def render_schematic(s: SchematicState) -> str:
     # ---- column, insulation, packed bed ---------------------------------------------
     o.append(f'<rect x="{x0 - 17:.1f}" y="{y_col_top:.1f}" width="{Wc + 34:.1f}" height="{Hc:.1f}" '
              f'fill="url(#insul)" stroke="#a89f86"/>')
-    o.append(_t(x0 - 24, y_col_top + 70, "Insulation (wrap / jacket)", 12, "#6b6247", "end"))
-    o.append(_line(x0 - 17, y_col_top + 66, x0 - 11, y_col_top + 66, C_TAG, 1, "3 3"))
+    ins_y = y_col_bot - 16 if vig else y_col_top + 66      # Vigreux: low, clear of the zone labels
+    o.append(_t(x0 - 24, ins_y + 4, "Insulation (wrap / jacket)", 12, "#6b6247", "end"))
+    o.append(_line(x0 - 17, ins_y, x0 - 11, ins_y, C_TAG, 1, "3 3"))
     o.append(_rect(x0, y_col_top, Wc, Hc, "#ffffff", C_GLASS, 1.6))
-    o.append(_rect(x0 + 1, y_bed_top, Wc - 2, Hp, "#e9eef3", "none", 0))
-    o.append(_rect(x0 + 1, y_bed_top, Wc - 2, Hp, "url(#packing)", "none", 0))
     sat = _clamp(s.saturation, 0.0, 1.0)
-    if sat > 0:
-        o.append(_rect(x0 + 1, y_bed_top, Wc - 2, Hp, C_LIQ, "none", 0, extra=f' fill-opacity="{0.10 + 0.45 * sat:.2f}"'))
-    o.append(_line(x0 + 1, y_bed_top, x1 - 1, y_bed_top, "#c0392b", 2.5, "4 2"))
-    o.append(_line(x0 + 1, y_bed_bot, x1 - 1, y_bed_bot, "#c0392b", 3))
-    plug_y = max(y_bed_top + 6, y_head_top + 104)          # keep clear of the TT-102 readout
-    o.append(_t(20, plug_y, "Retaining plug (top)", 12))
-    o.append(_line(140, plug_y - 4, x0, y_bed_top, C_TAG, 1, "3 3"))
-    o.append(_t(20, y_bed_bot + 5, "Bed support / constriction", 12))
-    o.append(_line(168, y_bed_bot + 1, x0, y_bed_bot, C_TAG, 1, "3 3"))
     mid = (y_bed_top + y_bed_bot) / 2
-    pack_txt = (f"stainless wool, {s.packing_size_mm:.2f} mm wire" if wool
-                else f"glass beads, {s.packing_size_mm:g} mm")
-    o.append(_t(20, mid - 14, "Packed bed", 12, weight="bold"))
-    o.append(_t(20, mid, pack_txt, 12))
-    o.append(_t(20, mid + 14, f"H_pack {s.H_pack_m:.2f} m, D {s.D_mm:.0f} mm", 12))
-    if sat > 0:
-        o.append(_t(20, mid + 28, f"liquid fills {sat:.0%} of voids", 12, C_LIQ))
+    if vig:
+        # Vigreux: an empty tube with rings of indentations pressed in from the wall.  Seen from the side
+        # each ring shows a tongue on either wall, sloping down and inward (three per ring, 120 deg apart).
+        o.append(_line(x0 + 1, y_bed_top, x1 - 1, y_bed_top, C_GLASS, 1, "4 2"))       # ends of the indented zone
+        o.append(_line(x0 + 1, y_bed_bot, x1 - 1, y_bed_bot, C_GLASS, 1, "4 2"))
+        pitch_px = s.ring_pitch_m * scale
+        tongue_h = max(4.0, (s.H_pack_m - (s.n_rings - 1) * s.ring_pitch_m) * scale)   # ring height, at least visible
+        depth_px = _clamp(s.indent_depth_mm * k, 3.0, 0.45 * Wc)
+        for i in range(max(1, s.n_rings)):
+            yc = y_bed_bot - tongue_h / 2 - i * pitch_px                                # rings counted from the bottom
+            if yc - tongue_h / 2 < y_bed_top - 0.5:
+                break                                                                    # never draw outside the zone
+            for xw, sign in ((x0 + 1, 1), (x1 - 1, -1)):
+                o.append(f'<polygon points="{xw:.1f},{yc - tongue_h / 2:.1f} {xw + sign * depth_px:.1f},{yc + tongue_h / 4:.1f} '
+                         f'{xw:.1f},{yc + tongue_h / 2:.1f}" fill="#dfe8ef" stroke="{C_GLASS}" stroke-width="1"/>')
+        o.append(_t(20, mid - 14, "Vigreux indented zone", 12, weight="bold"))
+        o.append(_t(20, mid, f"{s.n_rings} rings, {s.indent_depth_mm:g} mm dents", 12))
+        o.append(_t(20, mid + 14, f"H_zone {s.H_pack_m:.3f} m, bore {s.D_mm:.1f} mm", 12))
+    else:
+        o.append(_rect(x0 + 1, y_bed_top, Wc - 2, Hp, "#e9eef3", "none", 0))
+        o.append(_rect(x0 + 1, y_bed_top, Wc - 2, Hp, "url(#packing)", "none", 0))
+        if sat > 0:
+            o.append(_rect(x0 + 1, y_bed_top, Wc - 2, Hp, C_LIQ, "none", 0, extra=f' fill-opacity="{0.10 + 0.45 * sat:.2f}"'))
+        o.append(_line(x0 + 1, y_bed_top, x1 - 1, y_bed_top, "#c0392b", 2.5, "4 2"))
+        o.append(_line(x0 + 1, y_bed_bot, x1 - 1, y_bed_bot, "#c0392b", 3))
+        plug_y = max(y_bed_top + 6, y_head_top + 104)          # keep clear of the TT-102 readout
+        o.append(_t(20, plug_y, "Retaining plug (top)", 12))
+        o.append(_line(140, plug_y - 4, x0, y_bed_top, C_TAG, 1, "3 3"))
+        o.append(_t(20, y_bed_bot + 5, "Bed support / constriction", 12))
+        o.append(_line(168, y_bed_bot + 1, x0, y_bed_bot, C_TAG, 1, "3 3"))
+        pack_txt = (f"stainless wool, {s.packing_size_mm:.2f} mm wire" if wool
+                    else f"glass beads, {s.packing_size_mm:g} mm")
+        o.append(_t(20, mid - 14, "Packed bed", 12, weight="bold"))
+        o.append(_t(20, mid, pack_txt, 12))
+        o.append(_t(20, mid + 14, f"H_pack {s.H_pack_m:.2f} m, D {s.D_mm:.0f} mm", 12))
+        if sat > 0:
+            o.append(_t(20, mid + 28, f"liquid fills {sat:.0%} of voids", 12, C_LIQ))
     # vapour up the column, reflux return line
     o.append(_line(Xc + 8, y_col_bot - 2, Xc + 8, y_bed_bot + 4, C_VAP, 2.5, marker="aO"))
     o.append(_line(Xc + 8, y_bed_top - 3, Xc + 8, y_col_top + 8, C_VAP, 2.5, marker="aO"))
@@ -370,7 +398,7 @@ def render_schematic(s: SchematicState) -> str:
         yy = ly + 32 + 16 * row
         o.append(_line(790, yy, 830, yy, col, 2.5, dash) + _t(838, yy + 4, txt, 12))
     o.append(_line(940, ly + 32, 980, ly + 32, C_TAG, 1, "3 3") + _t(988, ly + 36, "Signal", 12))
-    o.append(_t(20, H_canvas - 12, "Schematic, not to scale except column height, bed height and diameter.", 11, "#555555", italic=True))
+    o.append(_t(20, H_canvas - 12, "Schematic, not to scale except column height, " + ("indented-zone height" if vig else "bed height") + " and diameter.", 11, "#555555", italic=True))
     o.append("</svg>")
     return "".join(o)
 
@@ -383,11 +411,26 @@ def _cut_label(c) -> str:
     return f"{c.T_lo_atm_c:.0f}\u2013{c.T_hi_atm_c:.0f} \u00b0C"
 
 
+def geometry_fields(g) -> dict:
+    """``SchematicState`` fields that describe a column geometry (packed or Vigreux).
+
+    One place for the mapping, so the live view, a design and a batch step all draw
+    the same column.  A Vigreux geometry (``fdc.vigreux.VigreuxGeometry``) also
+    carries its ring count, pitch, dent depth and the length of plain tube below
+    the indented zone.
+    """
+    out = dict(D_mm=g.D_m * 1000.0, H_pack_m=g.H_pack_m, H_col_m=g.H_col_m, packing_kind=g.kind,
+               packing_size_mm=g.size_m * 1000.0)
+    if g.kind == "vigreux":
+        out.update(n_rings=g.n_rings, ring_pitch_m=g.ring_pitch_m, indent_depth_mm=g.indent_depth_m * 1000.0,
+                   H_below_m=g.H_below_m)
+    return out
+
+
 def state_from_design(d, **overrides) -> SchematicState:
     """The designed column at rest (``fdc.design_mode.DesignResult``)."""
     g = d.geom
-    base = dict(D_mm=d.D_mm, H_pack_m=d.H_pack_m, H_col_m=d.H_col_m, packing_kind=g.kind,
-                packing_size_mm=g.size_m * 1000.0, R=d.R, q_heater_w=d.q_heater_w, p_top_mbar=d.p_top_mbar,
+    base = dict(**geometry_fields(g), R=d.R, q_heater_w=d.q_heater_w, p_top_mbar=d.p_top_mbar,
                 percent_flood=d.percent_flood, saturation=0.0, pot_fill=0.45)
     if d.verification is not None:
         base["cut_labels"] = tuple(_cut_label(c) for c in d.verification.cuts)
@@ -414,8 +457,7 @@ def state_from_batch(res, geom, spec, step: int, percent_flood: float | None = N
     pot_fill = pot_fill_start * _clamp(m_pot / spec.m_feed_kg, 0.0, 1.0)
     final = i == len(res.t_min) - 1 and res.stop_reason == "target range complete"
     return SchematicState(
-        D_mm=geom.D_m * 1000.0, H_pack_m=geom.H_pack_m, H_col_m=geom.H_col_m, packing_kind=geom.kind,
-        packing_size_mm=geom.size_m * 1000.0, R=spec.R, q_heater_w=spec.q_heater_w, p_top_mbar=spec.p_top_mbar,
+        **geometry_fields(geom), R=spec.R, q_heater_w=spec.q_heater_w, p_top_mbar=spec.p_top_mbar,
         T_pot_c=float(res.T_pot_c[i]), T_head_c=float(res.T_head_c[i]), p_pot_mbar=float(res.p_pot_mbar[i]),
         time_min=float(res.t_min[i]), saturation=saturation, percent_flood=percent_flood,
         flooded=res.stop_reason == "flooded" and i == len(res.t_min) - 1, pot_fill=pot_fill,
@@ -434,6 +476,7 @@ if __name__ == "__main__":
     from fdc.batch_pot import BatchSpec, simulate_batch
     from fdc.packing import PackingSpec, column_geometry
     from fdc.properties.feed import DEFAULT_WPPO_TBP, TBPCurve, characterise_feed
+    from fdc.vigreux import vigreux_geometry
 
     warnings.simplefilter("ignore")
     out = Path("schematic_demo")
@@ -452,6 +495,9 @@ if __name__ == "__main__":
                                          packing_size_mm=0.05, p_top_mbar=50.0, T_pot_c=88.0, T_head_c=61.0,
                                          percent_flood=62.0, saturation=0.2, cut_labels=("A", "B", "C", "D"),
                                          cut_masses_g=(40, 120, 80, 0), active_cut=3, time_min=95),
+        "vigreux": SchematicState(**geometry_fields(vigreux_geometry()), R=5.0, q_heater_w=100.0, p_top_mbar=100.0,
+                                  T_pot_c=210.0, T_head_c=140.0, p_pot_mbar=100.0, percent_flood=7.0, time_min=60,
+                                  cut_labels=("<150 \u00b0C", "150\u2013250 \u00b0C"), cut_masses_g=(60, 80), active_cut=1),
         "flooded": SchematicState(percent_flood=130.0, flooded=True, T_pot_c=120.0, T_head_c=70.0,
                                   saturation=0.8, time_min=30),
     }
