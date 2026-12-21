@@ -8,8 +8,8 @@ Run from the repository root:
 
 Layout
 ------
-* Sidebar : every input (feed, cut, operating point, column and packing,
-  calibration constants).  Live results update as you edit.
+* Sidebar : every input (feed, cut, operating point, column type and packing or
+  Vigreux dimensions, calibration constants).  Live results update as you edit.
 * Overview: key numbers, a verdict on the current column, the live schematic.
 * Rating  : simulate the batch (cuts, purity, recovery, timing) and scrub the
             schematic through time.
@@ -44,9 +44,10 @@ import streamlit.components.v1 as components
 
 from app import plots
 from app.run_log import GSheetLogger, MemoryLog, RunLogError, build_record
-from app.schematic import SchematicState, render_schematic, state_from_batch, state_from_design
+from app.schematic import (SchematicState, geometry_fields, render_schematic, state_from_batch,
+                           state_from_design)
 from fdc.batch_pot import BatchSpec, ThermalModel, simulate_batch
-from fdc.design_mode import DesignTargets, compare_packings, design_column
+from fdc.design_mode import DesignTargets, compare_packings, design_column, rate_vigreux_column
 from fdc.hetp import HETPModel, hetp as hetp_model, packed_height_required, stages_available
 from fdc.holdup import HoldupModel, internal_flows, liquid_holdup
 from fdc.hydraulics import HydraulicsModel, column_hydraulics
@@ -55,6 +56,7 @@ from fdc.properties.feed import DEFAULT_WPPO_TBP, TBPCurve, characterise_feed
 from fdc.properties.fluids import Components, mixture_properties
 from fdc.properties.vle import analyse_cut
 from fdc.stages import R_FACTOR_DEFAULT, SeparationSpec, cut_stage_requirement, required_reflux
+from fdc.vigreux import KUTATELADZE_C, VigreuxHydraulicsModel, VigreuxSpec, vigreux_geometry
 
 st.set_page_config(page_title="Packed distillation column", layout="wide")
 
@@ -124,6 +126,20 @@ class AppInputs:
     loading_coeff: float
     Ea_kj_mol: float
     T_limit_c: float
+    # column type and the Vigreux glassware (used only when column_type == "vigreux")
+    column_type: str = "packed"
+    vig_H_total_m: float = 0.29
+    vig_H_eff_m: float = 0.185
+    vig_H_below_m: float = 0.075
+    vig_circ_mm: float = 120.0
+    vig_wall_mm: float = 2.0
+    vig_n_rings: int = 8
+    vig_per_ring: int = 3
+    vig_pitch_m: float = 0.025
+    vig_depth_mm: float = 10.0
+    vig_width_mm: float = 8.0
+    vig_flood_c: float = KUTATELADZE_C
+    vig_k_ring: float = 1.0
 
 
 def fingerprint(inp: AppInputs) -> str:
@@ -166,27 +182,55 @@ def read_sidebar() -> AppInputs:
             eff = st.slider("Heater efficiency", 0.20, 1.00, 0.70, 0.05, key="eff")
             t_cond = st.number_input("Condenser coolant (\u00b0C)", -20.0, 60.0, 15.0, 1.0, key="T_cond")
         with st.expander("Column and packing", expanded=True):
+            column_type = st.radio("Column type", ["packed", "vigreux"], horizontal=True, key="column_type",
+                                   format_func=lambda k: "Packed column" if k == "packed" else "Vigreux column")
+            vig = column_type == "vigreux"          # packed-bed widgets stay (greyed out) so their values persist
             kind = st.radio("Packing", ["glass_beads", "steel_wool"], horizontal=True, key="kind",
-                            format_func=lambda k: "Glass beads" if k == "glass_beads" else "Steel wool")
+                            format_func=lambda k: "Glass beads" if k == "glass_beads" else "Steel wool", disabled=vig)
             size = st.number_input("Bead diameter (mm)" if kind == "glass_beads" else "Wire diameter (mm)",
                                    0.01, 25.0, 5.0 if kind == "glass_beads" else 0.05, 0.01 if kind == "steel_wool" else 0.5,
-                                   key=f"size_{kind}", format="%.2f")
-            use_eps = st.checkbox("I measured the void fraction", value=False, key="use_eps")
+                                   key=f"size_{kind}", format="%.2f", disabled=vig)
+            use_eps = st.checkbox("I measured the void fraction", value=False, key="use_eps", disabled=vig)
             eps = st.number_input("Void fraction", 0.20, 0.99, 0.40 if kind == "glass_beads" else 0.96, 0.01,
-                                  key=f"eps_{kind}", disabled=not use_eps)
-            d_mm = st.number_input("Column inner diameter (mm)", min_value=10.0, max_value=300.0, step=1.0, key="D_mm")
-            h_pack = st.number_input("Packed height (m)", min_value=0.05, max_value=5.0, step=0.05, key="H_pack_m")
-            h_top = st.number_input("Unpacked column above the bed (m)", 0.0, 1.0, 0.15, 0.01, key="h_top",
+                                  key=f"eps_{kind}", disabled=not use_eps or vig)
+            d_mm = st.number_input("Column inner diameter (mm)", min_value=10.0, max_value=300.0, step=1.0, key="D_mm", disabled=vig)
+            h_pack = st.number_input("Packed height (m)", min_value=0.05, max_value=5.0, step=0.05, key="H_pack_m", disabled=vig)
+            h_top = st.number_input("Unpacked column above the bed (m)", 0.0, 1.0, 0.15, 0.01, key="h_top", disabled=vig,
                                     help="Glass above the packing, up to the still head.")
-            h_bot = st.number_input("Unpacked column below the bed (m)", 0.0, 1.0, 0.10, 0.01, key="h_bottom",
+            h_bot = st.number_input("Unpacked column below the bed (m)", 0.0, 1.0, 0.10, 0.01, key="h_bottom", disabled=vig,
                                     help="Bed support and the glass between it and the flask neck.")
+        with st.expander("Vigreux column (indented tube)", expanded=vig):
+            st.caption("Used when the column type is Vigreux: an empty glass tube with rings of indentations, "
+                       "no packing. Defaults are the 29 cm column on the bench.")
+            vh_total = st.number_input("Total height (cm)", 5.0, 200.0, 29.0, 0.5, key="vig_h_total", disabled=not vig)
+            vh_eff = st.number_input("Indented (mass-transfer) zone (cm)", 2.0, 150.0, 18.5, 0.5, key="vig_h_eff",
+                                     disabled=not vig, help="Only this length gives stages.")
+            vh_below = st.number_input("Section below the zone, incl. joint (cm)", 0.0, 50.0, 7.5, 0.5,
+                                       key="vig_h_below", disabled=not vig)
+            v_circ = st.number_input("Outer circumference (mm)", 30.0, 500.0, 120.0, 1.0, key="vig_circ", disabled=not vig,
+                                     help="OD = circumference / pi (120 mm is 38.2 mm).")
+            v_wall = st.number_input("Glass wall thickness (mm)", 0.5, 10.0, 2.0, 0.1, key="vig_wall", disabled=not vig,
+                                     help="Assumed 2 mm: measure it, it sets the bore.")
+            v_rings = st.number_input("Rings of indentations", 1, 40, 8, 1, key="vig_rings", disabled=not vig)
+            v_per = st.number_input("Indentations per ring", 1, 6, 3, 1, key="vig_per_ring", disabled=not vig)
+            v_pitch = st.number_input("Ring spacing (cm)", 0.5, 10.0, 2.5, 0.1, key="vig_pitch", disabled=not vig)
+            v_depth = st.number_input("Indentation depth into the bore (mm)", 1.0, 40.0, 10.0, 0.5, key="vig_depth",
+                                      disabled=not vig)
+            v_width = st.number_input("Indentation width at the wall (mm)", 1.0, 30.0, 8.0, 0.5, key="vig_width",
+                                      disabled=not vig, help="Assumed 8 mm. With the depth it sets the area the rings block.")
         with st.expander("Calibration and model constants"):
             k_hetp = st.number_input("HETP multiplier", 0.2, 5.0, 1.0, 0.1, key="k_hetp")
-            use_wet = st.checkbox("Override wetted-area fraction (HETP and hold-up)", value=False, key="use_wet")
-            wet = st.number_input("Wetted fraction", 0.05, 1.0, 0.5, 0.05, key="wet", disabled=not use_wet)
+            use_wet = st.checkbox("Override wetted-area fraction (HETP and hold-up)", value=False, key="use_wet", disabled=vig)
+            wet = st.number_input("Wetted fraction", 0.05, 1.0, 0.5, 0.05, key="wet", disabled=not use_wet or vig)
             k_stat = st.number_input("Static hold-up multiplier", 0.0, 3.0, 1.0, 0.1, key="k_static")
             k_dyn = st.number_input("Dynamic hold-up multiplier", 0.0, 3.0, 1.0, 0.1, key="k_dynamic")
-            load_c = st.number_input("Flooding loading coefficient", 5.0, 60.0, 20.0, 1.0, key="loading_coeff")
+            load_c = st.number_input("Flooding loading coefficient", 5.0, 60.0, 20.0, 1.0, key="loading_coeff",
+                                     disabled=vig)
+            vig_flood = st.number_input("Vigreux flooding coefficient (Kutateladze C)", 0.5, 3.0, KUTATELADZE_C, 0.05,
+                                        key="vig_flood_c", disabled=not vig,
+                                        help="1.79 is for a clean tube; lower it if the column floods earlier.")
+            vig_kring = st.number_input("Vigreux ring-loss multiplier", 0.2, 10.0, 1.0, 0.1, key="vig_k_ring",
+                                        disabled=not vig)
             ea = st.number_input("Thermal degradation Ea (kJ/mol)", 50.0, 400.0, 200.0, 10.0, key="Ea")
             t_lim = st.number_input("Pot temperature limit (\u00b0C)", 100.0, 450.0, 300.0, 10.0, key="T_limit")
 
@@ -201,20 +245,60 @@ def read_sidebar() -> AppInputs:
     if hi <= lo:
         st.error("The cut's upper limit must be above its lower limit.")
         st.stop()
-    return AppInputs(
+    inp = AppInputs(
         tbp=pts, n_pseudo=n_pseudo, sg_feed=sg if use_sg else None, m_feed_kg=m_feed, T_lo_c=lo, T_hi_c=hi,
         r_key=r_key, gap_c=gap, p_top_mbar=p_top, R_auto=r_auto, R_manual=r_man, q_heater_w=q, efficiency=eff,
         T_condenser_c=t_cond, D_mm=d_mm, H_pack_m=h_pack, h_top_m=h_top, h_bottom_m=h_bot, kind=kind, size_mm=size,
         void_fraction=eps if use_eps else None, k_hetp=k_hetp, wetted_fraction=wet if use_wet else None,
-        k_static=k_stat, k_dynamic=k_dyn, loading_coeff=load_c, Ea_kj_mol=ea, T_limit_c=t_lim)
+        k_static=k_stat, k_dynamic=k_dyn, loading_coeff=load_c, Ea_kj_mol=ea, T_limit_c=t_lim,
+        column_type=column_type, vig_H_total_m=vh_total / 100.0, vig_H_eff_m=vh_eff / 100.0,
+        vig_H_below_m=vh_below / 100.0, vig_circ_mm=v_circ, vig_wall_mm=v_wall, vig_n_rings=int(v_rings),
+        vig_per_ring=int(v_per), vig_pitch_m=v_pitch / 100.0, vig_depth_mm=v_depth, vig_width_mm=v_width,
+        vig_flood_c=vig_flood, vig_k_ring=vig_kring)
+    if vig:                                          # report bad glassware here, not deep in a calculation
+        try:
+            vigreux_geometry(vigreux_spec(inp))
+        except ValueError as exc:
+            st.error(f"Vigreux dimensions: {exc}")
+            st.stop()
+    return inp
 
 
 def models(inp: AppInputs):
     """Calibration objects built from the inputs."""
     hold = HoldupModel(wetted_fraction=inp.wetted_fraction or 1.0, k_static=inp.k_static, k_dynamic=inp.k_dynamic)
-    hyd = HydraulicsModel(loading_coeff=inp.loading_coeff)
+    if inp.column_type == "vigreux":
+        hyd = VigreuxHydraulicsModel(k_ring=inp.vig_k_ring, flood_coeff=inp.vig_flood_c)
+    else:
+        hyd = HydraulicsModel(loading_coeff=inp.loading_coeff)
     het = HETPModel(k_hetp=inp.k_hetp, wetted_fraction=inp.wetted_fraction)
     return hold, hyd, het
+
+
+def vigreux_spec(inp: AppInputs) -> VigreuxSpec:
+    """The Vigreux glassware described by the sidebar."""
+    return VigreuxSpec(H_total_m=inp.vig_H_total_m, H_eff_m=inp.vig_H_eff_m, H_below_m=inp.vig_H_below_m,
+                       circumference_mm=inp.vig_circ_mm, wall_mm=inp.vig_wall_mm,
+                       n_indent=inp.vig_n_rings * inp.vig_per_ring, n_rings=inp.vig_n_rings,
+                       ring_pitch_m=inp.vig_pitch_m, indent_depth_mm=inp.vig_depth_mm,
+                       indent_width_mm=inp.vig_width_mm)
+
+
+def build_geometry(inp: AppInputs):
+    """Geometry of whichever column is selected (packed bed or Vigreux)."""
+    if inp.column_type == "vigreux":
+        return vigreux_geometry(vigreux_spec(inp))
+    spec = PackingSpec(inp.kind, inp.size_mm, void_fraction=inp.void_fraction)
+    return column_geometry(spec, inp.D_mm, inp.H_pack_m, inp.h_top_m, inp.h_bottom_m)
+
+
+def column_text(inp: AppInputs, geom) -> str:
+    """One-line description of the column for the operating sheet."""
+    if geom.kind == "vigreux":
+        return (f"Vigreux, {geom.D_m * 1000:.1f} mm bore, {geom.H_pack_m:.3f} m indented zone "
+                f"({geom.H_col_m:.2f} m body), {geom.n_indent} indentations in {geom.n_rings} rings")
+    return (f"{inp.D_mm:.0f} mm x {inp.H_pack_m:.2f} m packed ({geom.H_col_m:.2f} m body), "
+            f"{'glass beads' if inp.kind == 'glass_beads' else 'steel wool'} {inp.size_mm:g} mm")
 
 
 # --------------------------------------------------------------------------
@@ -269,12 +353,11 @@ def compute_live(key: str, _inp: AppInputs) -> Live:
     fluid = mixture_properties(Components.from_feed(feed), x_cut, cut.T_hi_c, inp.p_top_mbar)
     flows = internal_flows(inp.q_heater_w, fluid.latent_kj_kg, R_use, inp.efficiency)
 
-    spec = PackingSpec(inp.kind, inp.size_mm, void_fraction=inp.void_fraction)
-    geom, m2 = run_captured(column_geometry, spec, inp.D_mm, inp.H_pack_m, inp.h_top_m, inp.h_bottom_m)
+    geom, m2 = run_captured(build_geometry, inp)
     notices += m2
     het, m3 = run_captured(hetp_model, geom, fluid, flows, gov.alpha, het_m)
     notices += m3
-    N_avail = stages_available(inp.H_pack_m, het.hetp_m)
+    N_avail = stages_available(geom.H_pack_m, het.hetp_m)
     R_needed = max(required_reflux(N_avail, b.N_min, b.R_min) for b in req.boundaries)
     hyd, m4 = run_captured(column_hydraulics, geom, fluid, flows, hold_m, hyd_m)
     notices += m4
@@ -290,8 +373,8 @@ def compute_live(key: str, _inp: AppInputs) -> Live:
 # Records for the run log
 # --------------------------------------------------------------------------
 
-def input_columns(inp: AppInputs, R_used: float) -> dict:
-    return dict(
+def input_columns(inp: AppInputs, R_used: float, geom=None) -> dict:
+    d = dict(
         m_feed_kg=inp.m_feed_kg, n_pseudo=inp.n_pseudo, sg_feed=inp.sg_feed, tbp_json=repr(inp.tbp).replace(" ", ""),
         T_lo_c=inp.T_lo_c, T_hi_c=inp.T_hi_c, r_key=inp.r_key, gap_c=inp.gap_c, p_top_mbar=inp.p_top_mbar,
         R=R_used, R_mode="auto" if inp.R_auto else "manual", q_heater_w=inp.q_heater_w, efficiency=inp.efficiency,
@@ -299,6 +382,13 @@ def input_columns(inp: AppInputs, R_used: float) -> dict:
         packing_size_mm=inp.size_mm, void_fraction=inp.void_fraction, k_hetp=inp.k_hetp,
         wetted_fraction=inp.wetted_fraction, k_static=inp.k_static, k_dynamic=inp.k_dynamic,
         loading_coeff=inp.loading_coeff, Ea_kj_mol=inp.Ea_kj_mol, T_limit_c=inp.T_limit_c)
+    if inp.column_type == "vigreux" and geom is not None:
+        # the schema has no Vigreux columns: log the glassware in the packing columns so old sheets still work
+        # (packing_size_mm = dent depth, loading_coeff = the Kutateladze C; the other packed-bed constants do not apply)
+        d.update(D_mm=geom.D_m * 1000.0, H_pack_m=geom.H_pack_m, packing_kind="vigreux",
+                 packing_size_mm=geom.size_m * 1000.0, void_fraction=None, wetted_fraction=None,
+                 loading_coeff=inp.vig_flood_c)
+    return d
 
 
 def live_output_columns(live: Live) -> dict:
@@ -336,7 +426,7 @@ def make_record(source: str, inp: AppInputs, live: Live, batch: dict | None, des
             outputs.update(batch_output_columns(d.verification))
         run_id = design["run_id"]
     R_used = design["d"].R if source == "design" and design else live.R_use
-    return build_record(source, input_columns(inp, R_used), outputs, measured, label=label, run_id=run_id)
+    return build_record(source, input_columns(inp, R_used, live.geom), outputs, measured, label=label, run_id=run_id)
 
 
 def log_record(rec: dict) -> str:
@@ -370,8 +460,7 @@ def operating_sheet(inp: AppInputs, live: Live, batch: dict | None) -> str:
          f"charge {inp.m_feed_kg:.2f} kg", "", "## Set-up", "",
          f"- P_top {inp.p_top_mbar:.0f} mbar, R = {live.R_use:.2f} ({'1.3 x minimum' if inp.R_auto else 'manual'}), "
          f"heater {inp.q_heater_w:.0f} W (efficiency {inp.efficiency:.2f})",
-         f"- Column {inp.D_mm:.0f} mm x {inp.H_pack_m:.2f} m packed ({live.geom.H_col_m:.2f} m body), "
-         f"{'glass beads' if inp.kind == 'glass_beads' else 'steel wool'} {inp.size_mm:g} mm", "",
+         f"- Column {column_text(inp, live.geom)}", "",
          "## What to watch", "",
          f"- Collect the cut while the head thermometer (TT-102) reads {live.cut.T_lo_c:.0f}\u2013{live.cut.T_hi_c:.0f} \u00b0C",
          f"- Expected: {fnum(live.hyd.percent_flood, 0)} % of flooding, bed pressure drop {fnum(live.hyd.dp_total_mbar, 2)} mbar "
@@ -417,8 +506,7 @@ def live_state(inp: AppInputs, live: Live) -> SchematicState:
     labels = (f"<{inp.T_lo_c:.0f} \u00b0C", f"{inp.T_lo_c:.0f}\u2013{inp.T_hi_c:.0f} \u00b0C") if inp.T_lo_c > ibp else \
         (f"{inp.T_lo_c:.0f}\u2013{inp.T_hi_c:.0f} \u00b0C",)
     return SchematicState(
-        D_mm=inp.D_mm, H_pack_m=inp.H_pack_m, H_col_m=live.geom.H_col_m, packing_kind=inp.kind,
-        packing_size_mm=inp.size_mm, R=live.R_use, q_heater_w=inp.q_heater_w, p_top_mbar=inp.p_top_mbar,
+        **geometry_fields(live.geom), R=live.R_use, q_heater_w=inp.q_heater_w, p_top_mbar=inp.p_top_mbar,
         percent_flood=live.hyd.percent_flood, flooded=live.hyd.flooded, saturation=live.hold.saturation,
         cut_labels=labels, cut_masses_g=tuple(0.0 for _ in labels))
 
@@ -436,27 +524,35 @@ def tab_overview(inp: AppInputs, live: Live) -> None:
     c = st.columns(4)
     c[0].metric("Reflux needed with this column", fnum(live.R_needed, 2))
     c[1].metric("% of flooding", fnum(live.hyd.percent_flood, 0))
-    c[2].metric("Bed pressure drop", fnum(live.hyd.dp_total_mbar, 2, "mbar"), f"pot {fnum(live.hyd.p_pot_mbar, 1)} mbar", delta_color="off")
+    c[2].metric("Bed pressure drop", fnum(live.hyd.dp_total_mbar, 4 if live.geom.kind == "vigreux" else 2, "mbar"),
+               f"pot {fnum(live.hyd.p_pot_mbar, 2 if live.geom.kind == 'vigreux' else 1)} mbar", delta_color="off")
     c[3].metric("Liquid held on packing", f"{live.hold.mass_kg * 1000:.0f} g", f"{live.hold.saturation:.0%} of voids", delta_color="off")
 
+    what = "of indented length" if live.geom.kind == "vigreux" else "of packing"
     if live.hyd.flooded:
         st.error("The column floods at this heater power: lower the power, use larger packing or a wider column.")
     elif live.N_avail >= live.req.N_total:
         st.success(f"This column provides enough stages at R = {live.R_use:.2f}.")
     elif math.isfinite(live.R_needed):
         st.warning(f"Short of stages at R = {live.R_use:.2f}: it would need R \u2265 {live.R_needed:.2f} "
-                   f"(longer run), or about {fnum(live.H_required, 2)} m of packing.")
+                   f"(longer run), or about {fnum(live.H_required, 2)} m {what}.")
     else:
-        st.error(f"This column cannot make the cut at any reflux ratio; it needs about {fnum(live.H_required, 2)} m of packing "
+        st.error(f"This column cannot make the cut at any reflux ratio; it needs about {fnum(live.H_required, 2)} m {what} "
                  "at the chosen R. Use the Design tab.")
     if live.notices:
         with st.expander(f"Model notices ({len(live.notices)})"):
             for n in live.notices:
                 st.write("\u2022 " + n)
-    st.caption(f"Column body {live.geom.H_col_m:.2f} m ({live.geom.H_col_m * 3.281:.1f} ft) = packed {inp.H_pack_m:.2f} m "
-               f"({inp.H_pack_m * 3.281:.1f} ft) + {inp.h_top_m:.2f} m above + {inp.h_bottom_m:.2f} m below the bed. "
-               "The still head, condenser and flask neck sit on top of / below this. The unpacked lengths do not "
-               "affect the separation; only the packed height does.")
+    g = live.geom
+    if g.kind == "vigreux":
+        st.caption(f"Vigreux body {g.H_col_m:.2f} m ({g.H_col_m * 3.281:.1f} ft) = indented zone {g.H_pack_m:.3f} m + "
+                   f"{g.H_top_m:.2f} m above + {g.H_below_m:.3f} m below (with the joint). Only the indented zone gives "
+                   f"stages; the rings narrow the bore to {g.beta:.0%} of its free area.")
+    else:
+        st.caption(f"Column body {g.H_col_m:.2f} m ({g.H_col_m * 3.281:.1f} ft) = packed {inp.H_pack_m:.2f} m "
+                   f"({inp.H_pack_m * 3.281:.1f} ft) + {inp.h_top_m:.2f} m above + {inp.h_bottom_m:.2f} m below the bed. "
+                   "The still head, condenser and flask neck sit on top of / below this. The unpacked lengths do not "
+                   "affect the separation; only the packed height does.")
     show_schematic(live_state(inp, live))
 
 
@@ -515,7 +611,58 @@ def tab_rating(inp: AppInputs, live: Live, fp: str) -> None:
     st.download_button("Download operating sheet (Markdown)", operating_sheet(inp, live, b), "operating_sheet.md", key="dl_sheet")
 
 
+def tab_vigreux(inp: AppInputs, live: Live, fp: str) -> None:
+    """Design tab for the Vigreux column: it is fixed glassware, so rate it instead of sizing it."""
+    st.write("A Vigreux column is fixed glassware, so there is nothing to size. This rates what it can do for the "
+             "cut, pressure and heater power in the sidebar, and what it would take to do better.")
+    hold_m, hyd_m, het_m = models(inp)
+    if st.button("Rate Vigreux column", type="primary", key="btn_design"):
+        try:
+            with st.spinner("Rating (a few seconds)..."):
+                d, msgs = run_captured(
+                    rate_vigreux_column, live.feed, inp.p_top_mbar, inp.T_lo_c, inp.T_hi_c, inp.q_heater_w,
+                    spec=vigreux_spec(inp), m_feed_kg=inp.m_feed_kg, R=None if inp.R_auto else inp.R_manual,
+                    sep=SeparationSpec(inp.r_key, inp.gap_c), efficiency=inp.efficiency, hold_model=hold_m,
+                    hyd_model=hyd_m, hetp_cfg=het_m, verify=True)
+        except ValueError as exc:
+            st.error(str(exc))
+        else:
+            st.session_state["design"] = dict(d=d, msgs=msgs, fp=fp, run_id=uuid.uuid4().hex[:10])
+            autolog("design", inp, live)
+
+    dz = st.session_state.get("design")
+    if not dz or dz["d"].column_type != "vigreux":
+        return
+    d = dz["d"]
+    if dz["fp"] != fp:
+        st.warning("The inputs have changed since this rating: press **Rate Vigreux column** to update it.")
+    c = st.columns(4)
+    c[0].metric("Bore", f"{d.D_mm:.1f} mm", f"indented zone {d.H_pack_m * 100:.1f} of {d.H_col_m * 100:.0f} cm", delta_color="off")
+    c[1].metric("Stages needed", fnum(d.N_total), f"R = {d.R:.2f} (min {d.R_min:.2f})", delta_color="off")
+    c[2].metric("Stages it gives", fnum(d.N_available), f"HETP {d.hetp_m * 1000:.0f} mm", delta_color="off")
+    c[3].metric("Reflux needed with it", fnum(d.R_needed, 2))
+    c = st.columns(4)
+    c[0].metric("% of flooding", f"{d.percent_flood:.0f}")
+    c[1].metric("Pressure drop", f"{d.dp_mbar:.4f} mbar", f"pot {d.p_pot_mbar:.2f} mbar", delta_color="off")
+    c[2].metric("Liquid held up", f"{d.holdup_kg * 1000:.1f} g")
+    c[3].metric("Indented length for the cut", f"{d.H_required_m:.2f} m",
+                f"{d.H_required_m / d.H_pack_m:.1f} columns in series", delta_color="off")
+    for n in d.notes:
+        st.info(n)
+    if d.verification is not None:
+        t = d.verification.target
+        st.success(f"Simulated on this column: target {t.mass_kg * 1000:.0f} g, purity {t.purity:.2f}, "
+                   f"recovery {t.recovery:.2f}, {d.verification.t_batch_min:.0f} min.")
+    elif d.verification_error:
+        st.warning("Not verified by simulation: " + d.verification_error)
+    st.caption("Packing-size comparison and pressure sweeps apply to the packed column.")
+    show_schematic(state_from_design(d))
+
+
 def tab_design(inp: AppInputs, live: Live, fp: str) -> None:
+    if inp.column_type == "vigreux":
+        tab_vigreux(inp, live, fp)
+        return
     st.write("Solve diameter and packed height for the target cut, using the heater power, pressure and packing in the sidebar.")
     c = st.columns(3)
     flood = c[0].slider("Target % of flooding", 40, 90, 70, key="d_flood")
@@ -546,7 +693,7 @@ def tab_design(inp: AppInputs, live: Live, fp: str) -> None:
             autolog("design", inp, live)
 
     dz = st.session_state.get("design")
-    if dz:
+    if dz and dz["d"].column_type == "packed":      # a Vigreux rating has its own view
         d = dz["d"]
         if dz["fp"] != fp:
             st.warning("The inputs have changed since this design: press **Design column** to update it.")
