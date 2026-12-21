@@ -107,6 +107,11 @@ class BatchSpec:
     T_condenser_c: coolant temperature of the condensers [degC] (ASSUMPTION 15);
                   vapour that must condense below this temperature escapes to the
                   cold trap, so the run is flagged when the head is that cold.
+    first_cut_lo_c: lower limit of the first cut, atmospheric-equivalent degC
+                  (default None = the IBP).  Set it to simulate one cut of a longer
+                  procedure whose lighter cuts are already gone (see ``charge_mol``
+                  in ``simulate_batch``): the cut's purity and recovery are then
+                  judged against its true window, not against everything below it.
     """
 
     m_feed_kg: float
@@ -117,6 +122,7 @@ class BatchSpec:
     efficiency: float = 0.70
     target: int = -1
     T_condenser_c: float = 15.0
+    first_cut_lo_c: float | None = None
 
     def __post_init__(self):
         if self.m_feed_kg <= 0 or self.p_top_mbar <= 0 or self.q_heater_w <= 0:
@@ -130,6 +136,8 @@ class BatchSpec:
             raise ValueError("cut_edges_c must be a non-empty ascending sequence.")
         if not -len(edges) <= self.target < len(edges):
             raise ValueError("target must index one of the cuts.")
+        if self.first_cut_lo_c is not None and self.first_cut_lo_c >= edges[0]:
+            raise ValueError("first_cut_lo_c must lie below the first cut edge.")
 
 
 @dataclass(frozen=True)
@@ -305,6 +313,9 @@ class BatchResult:
     p_pot_mbar: np.ndarray = field(repr=False)
     cut_index: np.ndarray = field(repr=False)
     distillate_kg: np.ndarray = field(repr=False)      # cumulative, all cuts [kg]
+    # moles left per pseudo-component (pot residue plus the liquid returned from the packing):
+    # pass it as ``charge_mol`` to the next run to chain cuts of one procedure
+    residue_mol: np.ndarray | None = field(default=None, repr=False)
 
     def minutes_head_below(self, T_c: float) -> float:
         """Minutes the head temperature spent below ``T_c`` during collection."""
@@ -362,6 +373,8 @@ def simulate_batch(
     settings: SimSettings = SimSettings(),
     hold_model: HoldupModel = HoldupModel(),
     hyd_model: HydraulicsModel = HydraulicsModel(),
+    charge_mol: np.ndarray | None = None,
+    holdup_kg_fixed: float | None = None,
 ) -> BatchResult:
     """Simulate the batch run and return cut masses, purities, recoveries and timing.
 
@@ -372,6 +385,15 @@ def simulate_batch(
     hetp_m     : HETP [m].  If omitted it is estimated with ``hetp.py`` at the
                  start conditions of the target cut; pass your calibrated value
                  when you have one.
+    charge_mol : starting contents of the pot, moles per pseudo-component, instead
+                 of ``spec.m_feed_kg`` of fresh feed (``m_feed_kg`` is then not
+                 used).  Typically the ``residue_mol`` of an earlier run, so one
+                 cut at a time of a longer procedure can be simulated with its own
+                 pressure, reflux and power.  Recovery is then judged against the
+                 in-range material actually in this charge.
+    holdup_kg_fixed : liquid held on the packing [kg], from a measurement, in place
+                 of the correlation (use ``SimSettings(include_pressure_drop=False)``
+                 as well if the bed is not one the pressure-drop model describes).
     """
     comps = Components.from_feed(feed)
     props = comps.vle
@@ -385,7 +407,8 @@ def simulate_batch(
     ibp, fbp = feed.curve.ibp_c, feed.curve.fbp_c
 
     # ---- cut definitions ----------------------------------------------------
-    lows = [ibp] + edges[:-1]
+    first_lo = ibp if spec.first_cut_lo_c is None else max(spec.first_cut_lo_c, ibp)
+    lows = [first_lo] + edges[:-1]
     highs = edges
     T_head_edge = [float(boiling_point_at_pressure(e, p_top, k_w)) for e in edges]
     T_head_low = [float(boiling_point_at_pressure(max(l, ibp), p_top, k_w)) for l in lows]
@@ -397,7 +420,14 @@ def simulate_batch(
     N_total = stages_available(geom.H_pack_m, hetp_m)
 
     # ---- charge in moles --------------------------------------------------------
-    n_feed = 1000.0 * spec.m_feed_kg * feed.w / feed.mw           # mol
+    if charge_mol is None:
+        n_feed = 1000.0 * spec.m_feed_kg * feed.w / feed.mw       # mol, fresh feed
+        m_charge = spec.m_feed_kg
+    else:
+        n_feed = np.array(charge_mol, dtype=float)                # mol, given pot contents
+        if n_feed.shape != feed.w.shape or np.any(n_feed < 0) or n_feed.sum() <= 0:
+            raise ValueError("charge_mol must be non-negative, not all zero, one value per pseudo-component.")
+        m_charge = float(np.dot(n_feed, feed.mw)) / 1000.0        # kg
     n_feed_total = float(n_feed.sum())
 
     # hold-up taken out of the pot at the start (feed composition), returned at the end
@@ -407,11 +437,12 @@ def simulate_batch(
     flows0 = internal_flows(spec.q_heater_w, fl0.latent_kj_kg, spec.R, spec.efficiency)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        holdup_kg = liquid_holdup(geom, fl0, flows0, hold_model).mass_kg
-    if holdup_kg >= 0.5 * spec.m_feed_kg:
+        holdup_kg = (liquid_holdup(geom, fl0, flows0, hold_model).mass_kg if holdup_kg_fixed is None
+                     else float(holdup_kg_fixed))
+    if holdup_kg >= 0.5 * m_charge:
         raise ValueError(f"The column holds {holdup_kg * 1000:.0f} g of liquid, more than half "
-                         f"of the {spec.m_feed_kg * 1000:.0f} g charge; use a larger charge or a smaller column.")
-    inventory = n_feed * (holdup_kg / spec.m_feed_kg)             # mol, feed composition
+                         f"of the {m_charge * 1000:.0f} g charge; use a larger charge or a smaller column.")
+    inventory = n_feed * (holdup_kg / m_charge)                   # mol, feed composition
     n_pot = n_feed - inventory
 
     # ---- state and history ----------------------------------------------------
@@ -463,7 +494,7 @@ def simulate_batch(
 
         # start of collection: heat-up time to reach the first boiling point
         if step == 0:
-            t_heatup_s = (spec.m_feed_kg * thermal.cp_kj_kgk * 1000.0
+            t_heatup_s = (m_charge * thermal.cp_kj_kgk * 1000.0
                           * max(0.0, T_pot_c - thermal.T_ambient_c)
                           / (spec.efficiency * spec.q_heater_w))
             t_s = t_heatup_s
@@ -512,7 +543,10 @@ def simulate_batch(
         m_i = kg(dist[i])
         hi_i = min(highs[i], fbp)
         in_range = float(np.dot(dist[i] * feed.mw, weights[i])) / 1000.0
-        available = spec.m_feed_kg * feed.cut_mass_fraction(max(lows[i], ibp), hi_i)
+        if charge_mol is None:
+            available = spec.m_feed_kg * feed.cut_mass_fraction(max(lows[i], ibp), hi_i)
+        else:                                             # in-range material actually in this charge
+            available = float(np.dot(n_feed * feed.mw, weights[i])) / 1000.0
         cuts.append(CutResult(
             index=i, T_lo_atm_c=lows[i], T_hi_atm_c=highs[i],
             T_head_lo_c=T_head_low[i], T_head_hi_c=T_head_edge[i], mass_kg=m_i,
@@ -533,7 +567,7 @@ def simulate_batch(
         rate = np.array([arrhenius_factor(T + KELVIN_OFFSET, Ea, T_ref_K) for T in Tp_array])
         tau += float(np.trapezoid(rate, t_array))
 
-    balance = spec.m_feed_kg - (sum(c.mass_kg for c in cuts) + kg(residue_mol))
+    balance = m_charge - (sum(c.mass_kg for c in cuts) + kg(residue_mol))
     head = np.array(hist["Th"])
     dt_min = np.diff(t_array, prepend=t_array[0]) if len(t_array) else np.array([])
     light_min = float(np.sum(dt_min[head < spec.T_condenser_c])) if len(head) else 0.0
@@ -553,7 +587,7 @@ def simulate_batch(
         N_total=N_total, hetp_m=hetp_m, mass_balance_error_kg=balance, light_ends_min=light_min,
         t_min=t_array, T_pot_c=Tp_array, T_head_c=np.array(hist["Th"]),
         p_pot_mbar=np.array(hist["pp"]), cut_index=np.array(hist["ci"], dtype=int),
-        distillate_kg=np.array(hist["dist"]))
+        distillate_kg=np.array(hist["dist"]), residue_mol=residue_mol)
 
 
 def _kg(n_vec: np.ndarray, feed: FeedCharacterisation) -> float:
